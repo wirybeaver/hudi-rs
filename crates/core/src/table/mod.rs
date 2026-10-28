@@ -34,6 +34,7 @@ pub(crate) mod fs_view;
 mod listing;
 pub mod partition;
 pub(crate) mod validation;
+pub mod writer;
 
 pub use crate::config::read_options::{QueryType, ReadOptions};
 pub use crate::index::{HoodieKey, SimpleIndex};
