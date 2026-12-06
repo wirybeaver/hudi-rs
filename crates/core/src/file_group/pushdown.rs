@@ -179,6 +179,44 @@ pub(crate) fn filter_pushdown(
     })
 }
 
+/// Add typed bounds only on base-only reads. The row mask still evaluates every
+/// surviving row, including residuals and paths without usable statistics.
+pub(super) fn with_variant_predicates(
+    ordinary: Option<FilterPushdown>,
+    predicates: &[crate::expr::variant::VariantPredicate],
+    schema: &Schema,
+) -> Option<FilterPushdown> {
+    if predicates.is_empty()
+        || !predicates.iter().all(|p| {
+            schema
+                .field_with_name(p.column())
+                .is_ok_and(|f| f.has_valid_extension_type::<parquet::variant::VariantType>())
+        })
+    {
+        return ordinary;
+    }
+    let predicates = predicates.to_vec();
+    let mut pushdown = ordinary.unwrap_or_else(|| FilterPushdown {
+        row_filter: Arc::new(|_, _| None),
+        row_groups: Arc::new(|_| None),
+        pages: None,
+        mor_pk_safe: false,
+    });
+    let existing = pushdown.row_groups;
+    pushdown.row_groups = Arc::new(move |metadata| {
+        let mut groups =
+            existing(metadata).unwrap_or_else(|| (0..metadata.num_row_groups()).collect());
+        groups.retain(|&i| {
+            !predicates
+                .iter()
+                .any(|p| p.rules_out(metadata.row_group(i)))
+        });
+        Some(groups)
+    });
+    pushdown.mor_pk_safe = false;
+    Some(pushdown)
+}
+
 /// The rows of `row_groups`, in order, that no page statistics rule out, or
 /// `None` when the page index rules out none of them.
 ///

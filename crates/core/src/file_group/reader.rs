@@ -520,11 +520,19 @@ impl FileGroupReader {
             .flatten()
             .map(Into::into)
             .unwrap_or_default();
-        crate::file_group::pushdown::filter_pushdown(
+        let ordinary = crate::file_group::pushdown::filter_pushdown(
             &options.filters,
             &record_key_fields,
             data_schema,
             merges,
+        );
+        if merges {
+            return ordinary;
+        }
+        crate::file_group::pushdown::with_variant_predicates(
+            ordinary,
+            &options.variant_predicates,
+            data_schema,
         )
     }
 
@@ -569,6 +577,11 @@ impl FileGroupReader {
             }
             if !combined.iter().any(|c| c == field) {
                 combined.push(field.to_string());
+            }
+        }
+        for predicate in &options.variant_predicates {
+            if !combined.iter().any(|c| c == predicate.column()) {
+                combined.push(predicate.column().to_owned());
             }
         }
         if needs_commit_time_col {
@@ -1241,6 +1254,7 @@ impl FileGroupReader {
         let hudi_configs = self.hudi_configs.clone();
         let path = relative_path.to_string();
         let filters = Arc::new(options.filters.clone());
+        let variant_predicates = Arc::new(options.variant_predicates.clone());
         let final_projection = Arc::new(final_projection);
         // Validate once on first batch so typoed filter columns surface as errors
         // rather than silent no-ops in `filters_to_row_mask`.
@@ -1310,6 +1324,7 @@ impl FileGroupReader {
         let stream = base_stream.into_stream().filter_map(move |result| {
             let hudi_configs = hudi_configs.clone();
             let filters = filters.clone();
+            let variant_predicates = variant_predicates.clone();
             let final_projection = final_projection.clone();
             let validated = validated.clone();
             let target_schema = target_schema.clone();
@@ -1343,7 +1358,7 @@ impl FileGroupReader {
                             Ok(b) if b.num_rows() == 0 => return None,
                             Ok(b) => b,
                         };
-                        let batch = match apply_filter_mask(&filters, batch) {
+                        let batch = match apply_filter_mask(&filters, &variant_predicates, batch) {
                             Err(e) => return Some(Err(e)),
                             Ok(b) if b.num_rows() == 0 => return None,
                             Ok(b) => b,
@@ -1486,7 +1501,7 @@ fn create_commit_time_filter_mask(
 /// here; direct `FileGroupReader` callers must not pass such filters.
 fn apply_eager_options(options: &ReadOptions, batch: RecordBatch) -> Result<RecordBatch> {
     validate_fields_against_schemas(&options.filters, [batch.schema().as_ref()])?;
-    let batch = apply_filter_mask(&options.filters, batch)?;
+    let batch = apply_filter_mask(&options.filters, &options.variant_predicates, batch)?;
     project_batch_by_names(batch, options.projection.as_deref())
 }
 
@@ -1503,11 +1518,18 @@ fn apply_commit_time_filter(hudi_configs: &HudiConfigs, batch: RecordBatch) -> R
 ///
 /// Filters whose field is not present in the batch (e.g., partition columns already
 /// pruned upstream) are skipped — see [`crate::expr::filter::filters_to_row_mask`].
-fn apply_filter_mask(filters: &[Filter], batch: RecordBatch) -> Result<RecordBatch> {
-    if filters.is_empty() {
+fn apply_filter_mask(
+    filters: &[Filter],
+    predicates: &[crate::expr::variant::VariantPredicate],
+    batch: RecordBatch,
+) -> Result<RecordBatch> {
+    if filters.is_empty() && predicates.is_empty() {
         return Ok(batch);
     }
-    let mask = filters_to_row_mask(filters, &batch)?;
+    let mut mask = filters_to_row_mask(filters, &batch)?;
+    for predicate in predicates {
+        mask = arrow::compute::and(&mask, &predicate.evaluate(&batch)?)?;
+    }
     filter_record_batch(&batch, &mask)
         .map_err(|e| ReadFileSliceError(format!("Failed to apply filter mask: {e:?}")))
 }
@@ -1588,6 +1610,70 @@ mod tests {
         assert_eq!(batch.num_rows(), 1);
         assert_eq!(volume.file_row_groups.load(Relaxed), 5);
         assert_eq!(volume.row_groups_read.load(Relaxed), 1);
+    }
+
+    #[tokio::test]
+    async fn variant_pruning_keeps_sparse_row_groups() {
+        use crate::expr::{filter::col, variant::VariantPredicate};
+        use crate::table::{AppendOptions, Table};
+        use arrow_array::{ArrayRef, Int32Array, StringArray};
+        use arrow_schema::{DataType, Field, Schema};
+        use parquet::variant::json_to_variant;
+        use std::sync::atomic::Ordering::Relaxed;
+        let dir = tempfile::tempdir().unwrap();
+        let mut table = Table::create(dir.path().to_str().unwrap())
+            .with_table_name("variant_groups")
+            .with_record_key_fields(["id"])
+            .with_option("hoodie.parquet.block.size", "2048")
+            .with_option("hoodie.copyonwrite.record.size.estimate", "1024")
+            .create()
+            .await
+            .unwrap();
+        let json: ArrayRef = Arc::new(StringArray::from(vec![
+            "1", "2", r#""bad""#, "3", "100", "101",
+        ]));
+        let variants = json_to_variant(&json).unwrap();
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int32, false),
+            variants.field("v"),
+        ]));
+        let batch = RecordBatch::try_new(
+            schema,
+            vec![
+                Arc::new(Int32Array::from_iter_values(0..6)),
+                Arc::new(variants.into_inner()),
+            ],
+        )
+        .unwrap();
+        table
+            .append_with(
+                [batch],
+                AppendOptions {
+                    variant_shredding: [("v".into(), DataType::Int64)].into(),
+                },
+            )
+            .await
+            .unwrap();
+        let file = std::fs::read_dir(dir.path())
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .find(|n| n.ends_with(".parquet"))
+            .unwrap();
+        let reader = table
+            .create_file_group_reader_with_options(None, std::iter::empty::<(&str, &str)>())
+            .await
+            .unwrap();
+        let volume = reader.storage.read_volume();
+        let options = ReadOptions::new().with_variant_predicate(
+            VariantPredicate::new(col("v").eq("100"), "", DataType::Int64).unwrap(),
+        );
+        let out = reader
+            .read_file_slice_from_paths(&file, Vec::<String>::new(), &options)
+            .await
+            .unwrap();
+        assert_eq!(out.num_rows(), 1);
+        assert_eq!(volume.file_row_groups.load(Relaxed), 3);
+        assert_eq!(volume.row_groups_read.load(Relaxed), 2);
     }
 
     /// A filtered slice read skips the pages of a surviving row group that the

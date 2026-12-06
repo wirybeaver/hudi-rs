@@ -114,35 +114,40 @@ impl FilePruner {
             };
 
             // Check if this filter can prune the file
-            if self.can_prune_by_filter(filter, col_stats) {
+            if filter.rules_out(col_stats) {
                 return false; // File can be pruned
             }
         }
 
         true // File should be included
     }
+}
 
+impl SchemableFilter {
     /// Determines if a file can be pruned based on a single filter and column stats.
     ///
     /// Returns `true` if the file can definitely be pruned (no rows can match).
-    fn can_prune_by_filter(&self, filter: &SchemableFilter, col_stats: &ColumnStatistics) -> bool {
+    pub(crate) fn rules_out(&self, col_stats: &ColumnStatistics) -> bool {
         let min = &col_stats.min_value;
         let max = &col_stats.max_value;
 
         // IN/NOT IN carry multiple values and are handled separately
-        match filter.operator {
-            ExprOperator::In => return self.can_prune_in(filter, min, max),
-            ExprOperator::NotIn => return self.can_prune_not_in(filter, min, max),
+        match self.operator {
+            ExprOperator::In => return self.can_prune_in(min, max),
+            ExprOperator::NotIn => return self.can_prune_not_in(min, max),
             _ => {}
         }
 
         // Get the filter value as an ArrayRef
-        let filter_array = self.extract_filter_array(filter);
+        let filter_array = self
+            .values
+            .first()
+            .and_then(|v| Self::extract_value_array(v));
         let Some(filter_value) = filter_array else {
             return false; // Cannot extract value, don't prune
         };
 
-        match filter.operator {
+        match self.operator {
             ExprOperator::Eq => {
                 // Prune if: value < min OR value > max
                 self.can_prune_eq(&filter_value, min, max)
@@ -174,20 +179,15 @@ impl FilePruner {
     }
 
     /// Prune for `col IN (v1, v2, ...)`: prune if every value is outside [min, max]
-    fn can_prune_in(
-        &self,
-        filter: &SchemableFilter,
-        min: &Option<ArrayRef>,
-        max: &Option<ArrayRef>,
-    ) -> bool {
+    fn can_prune_in(&self, min: &Option<ArrayRef>, max: &Option<ArrayRef>) -> bool {
         // Need both min and max to make this decision
-        if min.is_none() || max.is_none() || filter.values.is_empty() {
+        if min.is_none() || max.is_none() || self.values.is_empty() {
             return false;
         }
 
         // Prune if every value in the list is outside [min, max]
-        filter.values.iter().all(|value| {
-            let Some(value_array) = self.extract_value_array(value) else {
+        self.values.iter().all(|value| {
+            let Some(value_array) = Self::extract_value_array(value) else {
                 return false;
             };
             self.can_prune_eq(&value_array, min, max)
@@ -195,16 +195,11 @@ impl FilePruner {
     }
 
     /// Prune for `col NOT IN (v1, v2, ...)`: prune if min = max = value for one of the excluded values
-    fn can_prune_not_in(
-        &self,
-        filter: &SchemableFilter,
-        min: &Option<ArrayRef>,
-        max: &Option<ArrayRef>,
-    ) -> bool {
+    fn can_prune_not_in(&self, min: &Option<ArrayRef>, max: &Option<ArrayRef>) -> bool {
         // `col NOT IN (v1, v2, ...)` is `col != v1 AND col != v2 AND ...`.
         // The file can be pruned if any single `!=` term proves no rows can match.
-        filter.values.iter().any(|value| {
-            self.extract_value_array(value)
+        self.values.iter().any(|value| {
+            Self::extract_value_array(value)
                 .is_some_and(|value| self.can_prune_ne(&value, min, max))
         })
     }
@@ -299,16 +294,8 @@ impl FilePruner {
         cmp::lt(max_val, value).map(|r| r.value(0)).unwrap_or(false)
     }
 
-    /// Extracts the (single-value) filter value as an ArrayRef.
-    fn extract_filter_array(&self, filter: &SchemableFilter) -> Option<ArrayRef> {
-        filter
-            .values
-            .first()
-            .and_then(|v| self.extract_value_array(v))
-    }
-
     /// Extracts a single filter value as an ArrayRef.
-    fn extract_value_array(&self, value: &Scalar<ArrayRef>) -> Option<ArrayRef> {
+    fn extract_value_array(value: &Scalar<ArrayRef>) -> Option<ArrayRef> {
         let (array, is_scalar) = value.get();
         if array.is_empty() {
             return None;

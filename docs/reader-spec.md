@@ -355,5 +355,12 @@ COW and MOR reads expose Variants as Arrow structs with the `arrow.parquet.varia
 Projection reconstructs shredded values from `typed_value` and the residual. SQL null and Variant null stay distinct.
 Use `parquet::variant::VariantArray::try_new` to decode by child name regardless of storage order.
 
-DataFusion routes Variant tables through the Hudi file-group reader. This path supports filters on ordinary columns
-and skips Parquet row-group and page pruning. The provider does not push down Variant comparisons.
+For a typed Rust filter, pass `VariantPredicate::new(col("v").gt("10"), "items[0].price", DataType::Int64)?`
+to `ReadOptions::with_variant_predicate`. The root column can be omitted from the output projection.
+Missing paths, SQL null, Variant null and failed scalar conversions yield SQL null.
+
+In DataFusion, call `hudi_datafusion::variant::register_variant_functions(&ctx)` before querying,
+then use expressions such as `variant_get_int64(v, 'price') > 10` in SQL. The functions also support
+`int32`, `boolean`, `double` and `string` result types. A base-only scan can skip a Parquet row group
+when every row has a typed scalar at the object path and its bounds exclude the predicate.
+A slice with logs evaluates Variant predicates after merging.

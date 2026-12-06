@@ -42,6 +42,7 @@
 
 pub(crate) mod hudi_exec;
 pub(crate) mod util;
+pub mod variant;
 
 use std::collections::{HashMap, VecDeque};
 use std::error::Error;
@@ -783,7 +784,11 @@ impl HudiDataSource {
             .iter()
             .any(|conjunct| Self::can_push_down_expr(table_schema, conjunct));
 
-        if !has_pushable_conjunct {
+        if !has_pushable_conjunct
+            && !conjuncts
+                .iter()
+                .any(|e| variant::predicate(table_schema, e).is_some())
+        {
             return TableProviderFilterPushDown::Unsupported;
         }
 
@@ -1073,11 +1078,17 @@ impl TableProvider for HudiDataSource {
         let read_optimized = self.effective_read_optimized();
         let partition_read_options =
             self.scan_read_options(partition_pushdown_filters.clone(), read_optimized)?;
-        let all_read_options = if all_filters_are_partition_filters {
+        let mut all_read_options = if all_filters_are_partition_filters {
             partition_read_options.clone()
         } else {
             self.scan_read_options(all_pushdown_filters.clone(), read_optimized)?
         };
+
+        all_read_options.variant_predicates = filters
+            .iter()
+            .flat_map(split_conjunction)
+            .filter_map(|expr| variant::predicate(&self.schema, expr))
+            .collect();
 
         let format_decision =
             self.use_parquet_source_without_file_slices(&partition_read_options)?;

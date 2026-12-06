@@ -309,3 +309,104 @@ async fn variant_footer_keeps_only_comparable_child_ranges() {
     ranges.sort();
     assert_eq!(ranges, [None, Some((1, 5))]);
 }
+
+#[tokio::test]
+async fn typed_path_filter_matches_full_scan_across_layouts() {
+    use futures::TryStreamExt;
+    use hudi_core::expr::{filter::col, variant::VariantPredicate};
+    use hudi_core::table::AppendOptions;
+    let dir = tempfile::tempdir().unwrap();
+    let mut table = Table::create(dir.path().to_str().unwrap())
+        .with_table_name("mixed")
+        .with_record_key_fields(["id"])
+        .create()
+        .await
+        .unwrap();
+    let options = AppendOptions {
+        variant_shredding: [(
+            "v".into(),
+            DataType::Struct(vec![Field::new("k", DataType::Int64, true)].into()),
+        )]
+        .into(),
+    };
+    table
+        .append_with(
+            [fixture::batch(
+                vec![1, 2],
+                vec![Some(r#"{"k":1}"#), Some(r#"{"k":5}"#)],
+            )],
+            options.clone(),
+        )
+        .await
+        .unwrap();
+    table
+        .append_with(
+            [fixture::batch(
+                vec![3, 4],
+                vec![Some(r#"{"k":20}"#), Some(r#"{"k":"100"}"#)],
+            )],
+            options,
+        )
+        .await
+        .unwrap();
+    table
+        .append([fixture::batch(
+            vec![5, 6, 7, 8, 9],
+            vec![
+                Some(r#"{"k":100}"#),
+                None,
+                Some("null"),
+                Some("{}"),
+                Some(r#"{"k":"bad"}"#),
+            ],
+        )])
+        .await
+        .unwrap();
+    let predicate = VariantPredicate::new(col("v").eq("100"), "k", DataType::Int64).unwrap();
+    let ids = |batches: &[RecordBatch]| {
+        let mut result: Vec<_> = batches
+            .iter()
+            .flat_map(|b| {
+                b.column_by_name("id")
+                    .unwrap()
+                    .as_any()
+                    .downcast_ref::<Int32Array>()
+                    .unwrap()
+                    .values()
+                    .iter()
+                    .copied()
+            })
+            .collect();
+        result.sort();
+        result
+    };
+    let full = table.read(&ReadOptions::new()).await.unwrap();
+    let expected: Vec<_> = full
+        .iter()
+        .map(|b| arrow::compute::filter_record_batch(b, &predicate.evaluate(b).unwrap()).unwrap())
+        .collect();
+    let options = ReadOptions::new()
+        .with_variant_predicate(predicate)
+        .with_projection(["id"]);
+    let actual = table.read(&options).await.unwrap();
+    assert_eq!(ids(&actual), ids(&expected));
+    assert_eq!(ids(&actual), vec![5]);
+    let streamed: Vec<_> = table
+        .read_stream(&options)
+        .await
+        .unwrap()
+        .try_collect()
+        .await
+        .unwrap();
+    assert_eq!(ids(&streamed), ids(&actual));
+
+    let residual = VariantPredicate::new(col("v").eq("100"), "k", DataType::Utf8).unwrap();
+    let options = ReadOptions::new()
+        .with_projection(["id"])
+        .with_variant_predicate(residual);
+    let matches = ids(&table.read(&options).await.unwrap());
+    assert!(
+        matches.contains(&4),
+        "the residual string must match: {matches:?}"
+    );
+}

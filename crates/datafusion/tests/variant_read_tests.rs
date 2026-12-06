@@ -77,3 +77,30 @@ async fn test_shredded_variant_scan_matches_the_core_reader() {
         .unwrap();
     assert_eq!(variant_rows(&batches), expected);
 }
+
+#[tokio::test]
+async fn sql_extracts_and_filters_the_merged_variant() {
+    use arrow_array::cast::AsArray;
+    use hudi_datafusion::variant::register_variant_functions;
+    for name in ["variant_cow", "variant_mor_avro", "variant_mor_spark"] {
+        let root = variant_table_path(name);
+        let ctx = SessionContext::new();
+        register_variant_functions(&ctx);
+        ctx.register_table(
+            "vtable",
+            Arc::new(HudiDataSource::new(root.to_str().unwrap()).await.unwrap()),
+        )
+        .unwrap();
+        let frame = ctx.sql("SELECT variant_get_boolean(v, 'updated') AS updated FROM vtable WHERE variant_get_int64(v, 'new_field') = 123").await.unwrap();
+        let plan = displayable(frame.clone().create_physical_plan().await.unwrap().as_ref())
+            .indent(true)
+            .to_string();
+        assert!(plan.contains("variant_predicates=1"), "{plan}");
+        let result = frame.collect().await.unwrap();
+        let values: Vec<_> = result
+            .iter()
+            .flat_map(|b| b.column(0).as_boolean().iter())
+            .collect();
+        assert_eq!(values, vec![Some(true)], "{name}");
+    }
+}

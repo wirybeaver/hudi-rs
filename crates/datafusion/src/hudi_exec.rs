@@ -340,7 +340,15 @@ impl DisplayAs for HudiScanExec {
                     self.file_slice_read_concurrency,
                     self.projection,
                     self.limit,
-                )
+                )?;
+                if !self.read_options.variant_predicates.is_empty() {
+                    write!(
+                        f,
+                        ", variant_predicates={}",
+                        self.read_options.variant_predicates.len()
+                    )?;
+                }
+                Ok(())
             }
             _ => {
                 write!(f, "HudiScanExec")

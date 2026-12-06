@@ -2084,6 +2084,7 @@ impl Table {
             let row_filters = row_filters.clone();
             let options = ReadOptions {
                 filters: row_filters,
+                variant_predicates: fg_options_template.variant_predicates.clone(),
                 projection,
                 hudi_options: per_slice_hudi_options.clone(),
             };

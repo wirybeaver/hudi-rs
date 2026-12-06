@@ -83,6 +83,9 @@ pub struct ReadOptions {
     ///   always get only rows that match regardless of the planning path.
     pub filters: Vec<Filter>,
 
+    /// Typed Variant comparisons, ANDed with the ordinary column filters.
+    pub variant_predicates: Vec<crate::expr::variant::VariantPredicate>,
+
     /// Column names to project (select). If None, all columns are read.
     pub projection: Option<Vec<String>>,
 
@@ -182,6 +185,15 @@ impl ReadOptions {
             )
         }))?;
         Ok(self)
+    }
+
+    /// Adds a typed Variant path predicate, evaluated on the merged rows.
+    pub fn with_variant_predicate(
+        mut self,
+        predicate: crate::expr::variant::VariantPredicate,
+    ) -> Self {
+        self.variant_predicates.push(predicate);
+        self
     }
 
     /// Sets the column projection (which columns to read).
