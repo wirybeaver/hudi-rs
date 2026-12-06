@@ -29,6 +29,8 @@
 //! direct comparison using `arrow_ord::cmp` functions without custom enum types.
 
 pub(crate) mod estimator;
+mod variant;
+pub use variant::variant_path_bounds;
 
 use std::collections::HashMap;
 use std::str::FromStr;

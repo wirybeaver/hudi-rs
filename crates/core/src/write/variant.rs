@@ -24,7 +24,7 @@ use arrow_array::{Array, ArrayRef, RecordBatch, cast::AsArray};
 use arrow_schema::{DataType, Field, Schema};
 use parquet::arrow::{ArrowSchemaConverter, arrow_writer::ArrowWriterOptions};
 use parquet::basic::LogicalType;
-use parquet::file::properties::WriterProperties;
+use parquet::file::properties::{EnabledStatistics, WriterProperties};
 use parquet::schema::types::{SchemaDescriptor, Type, TypePtr};
 use parquet::variant::{Variant, VariantArray, VariantType, shred_variant};
 use std::collections::BTreeMap;
@@ -129,16 +129,41 @@ pub(super) fn writer_options(
     schema: &Schema,
     props: WriterProperties,
 ) -> Result<ArrowWriterOptions> {
-    let options = ArrowWriterOptions::new().with_properties(props);
     if !schema.fields().iter().any(|f| contains_variant(f)) {
-        return Ok(options);
+        return Ok(ArrowWriterOptions::new().with_properties(props));
     }
     let converted = ArrowSchemaConverter::new().convert(schema)?;
-    Ok(
-        options.with_parquet_schema(SchemaDescriptor::new(variant_v1(
-            &converted.root_schema_ptr(),
-        )?)),
-    )
+    let descriptor = SchemaDescriptor::new(variant_v1(&converted.root_schema_ptr())?);
+    let mut props = props.into_builder();
+    for leaf in descriptor.columns() {
+        let path = leaf.path();
+        if !matches!(
+            path.parts().last().map(String::as_str),
+            Some("value" | "metadata")
+        ) {
+            continue;
+        }
+        // Follow path components (not dotted strings): ordinary user columns can
+        // have the same names as the Variant envelope, including inside a list.
+        let mut node = descriptor.root_schema();
+        for part in path.parts() {
+            if matches!(
+                node.get_basic_info().logical_type_ref(),
+                Some(LogicalType::Variant(_))
+            ) {
+                props = props.set_column_statistics_enabled(path.clone(), EnabledStatistics::None);
+                break;
+            }
+            node = node
+                .get_fields()
+                .iter()
+                .find(|f| f.name() == part)
+                .ok_or_else(|| CoreError::Schema(format!("missing Parquet field in {path:?}")))?;
+        }
+    }
+    Ok(ArrowWriterOptions::new()
+        .with_properties(props.build())
+        .with_parquet_schema(descriptor))
 }
 
 // Arrow 59 omits specification_version; parquet-java interprets that as zero,

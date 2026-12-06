@@ -254,3 +254,58 @@ async fn append_to_spark_variant_table() {
     );
     std::fs::remove_dir_all(root).unwrap();
 }
+
+#[tokio::test]
+async fn variant_footer_keeps_only_comparable_child_ranges() {
+    use arrow_array::{cast::AsArray, types::Int64Type};
+    use hudi_core::{statistics::variant_path_bounds, table::AppendOptions};
+    use parquet::file::reader::{FileReader, SerializedFileReader};
+    let dir = tempfile::tempdir().unwrap();
+    let mut table = Table::create(dir.path().to_str().unwrap())
+        .with_table_name("variant_ranges")
+        .with_record_key_fields(["id"])
+        .create()
+        .await
+        .unwrap();
+    let opts = AppendOptions {
+        variant_shredding: [(
+            "v".into(),
+            DataType::Struct(vec![Field::new("k", DataType::Int64, true)].into()),
+        )]
+        .into(),
+    };
+    for (ids, json) in [
+        (vec![1, 2], vec![Some(r#"{"k":5}"#), Some(r#"{"k":1}"#)]),
+        (
+            vec![3, 4],
+            vec![Some(r#"{"k":50}"#), Some(r#"{"k":"100"}"#)],
+        ),
+    ] {
+        table
+            .append_with([fixture::batch(ids, json)], opts.clone())
+            .await
+            .unwrap();
+    }
+    let mut ranges = Vec::new();
+    for path in std::fs::read_dir(dir.path())
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .filter(|p| p.extension().is_some_and(|s| s == "parquet"))
+    {
+        let reader = SerializedFileReader::new(std::fs::File::open(path).unwrap()).unwrap();
+        let group = reader.metadata().row_group(0);
+        for chunk in group.columns() {
+            let path = chunk.column_path().parts();
+            if path[0] == "v" && matches!(path.last().unwrap().as_str(), "metadata" | "value") {
+                assert!(chunk.statistics().is_none());
+            }
+        }
+        assert!(variant_path_bounds(group, "v", &[]).is_none());
+        ranges.push(variant_path_bounds(group, "v", &["k"]).map(|s| {
+            let bound = |a: Option<ArrayRef>| a.unwrap().as_primitive::<Int64Type>().value(0);
+            (bound(s.min_value), bound(s.max_value))
+        }));
+    }
+    ranges.sort();
+    assert_eq!(ranges, [None, Some((1, 5))]);
+}
