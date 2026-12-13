@@ -84,6 +84,83 @@ fn validate_shredding_target(name: &str, target: &DataType) -> Result<()> {
     }
 }
 
+/// Recover the writer's target from a Parquet Variant envelope. An object
+/// wraps each child in its own (value, typed_value) pair, as do list elements.
+fn shredding_type(envelope: &DataType) -> Option<DataType> {
+    let DataType::Struct(fields) = envelope else {
+        return None;
+    };
+    let (_, typed) = fields.find("typed_value")?;
+    match typed.data_type() {
+        DataType::Struct(children) => {
+            let fields: Vec<_> = children
+                .iter()
+                .filter_map(|child| {
+                    let ty = shredding_type(child.data_type())?;
+                    Some(Field::new(child.name(), ty, true))
+                })
+                .collect();
+            (!fields.is_empty()).then(|| DataType::Struct(fields.into()))
+        }
+        DataType::List(element) => {
+            let ty = shredding_type(element.data_type())?;
+            Some(DataType::List(Arc::new(Field::new(
+                element.name(),
+                ty,
+                true,
+            ))))
+        }
+        ty => Some(ty.clone()),
+    }
+}
+
+/// Each file group can have a different physical layout. Follow only paths
+/// that are still Variants in the logical schema being compacted.
+pub(super) fn compaction_targets(
+    logical: &Schema,
+    physical: &Schema,
+) -> BTreeMap<String, DataType> {
+    fn collect(
+        path: String,
+        field: &Field,
+        source: &Field,
+        targets: &mut BTreeMap<String, DataType>,
+    ) {
+        if field.has_valid_extension_type::<VariantType>() {
+            // A foreign writer can use a target we cannot write (e.g. UUID).
+            // Keep those values in the logical encoding.
+            if let Some(ty) = shredding_type(source.data_type())
+                && validate_shredding_target(&path, &ty).is_ok()
+            {
+                targets.insert(path, ty);
+            }
+            return;
+        }
+        match (field.data_type(), source.data_type()) {
+            (DataType::Struct(children), DataType::Struct(stored)) => {
+                for child in children {
+                    if let Some((_, physical)) = stored.find(child.name()) {
+                        collect(format!("{path}.{}", child.name()), child, physical, targets);
+                    }
+                }
+            }
+            (DataType::List(child), DataType::List(physical)) => {
+                collect(format!("{path}[]"), child, physical, targets);
+            }
+            _ => {}
+        }
+    }
+    let mut targets = BTreeMap::new();
+    for field in logical.fields() {
+        if contains_variant(field)
+            && let Ok(source) = physical.field_with_name(field.name())
+        {
+            collect(field.name().clone(), field, source, &mut targets);
+        }
+    }
+    targets
+}
+
 // Hudi column names are Avro identifiers. A dot descends into a struct and
 // [] applies the rest of the path to each list element, independent of the
 // Arrow element field name.

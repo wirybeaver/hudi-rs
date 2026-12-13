@@ -33,8 +33,9 @@ hudi-rs and Hudi Spark on Spark 4.1+ support shredded snapshots. Use unshredded 
 Spark 4.0, Hive and Flink readers. The native MOR writer can shred Parquet log blocks.
 The Java writer keeps log blocks unshredded and shreds base files at compaction.
 
-Shredding targets apply to one write. Native compaction, deletes that rewrite base files,
-and later upserts without targets write the affected file groups unshredded.
+Native MOR compaction reuses supported shredding targets from each group's base file.
+Groups with no base file or an unshredded base compact to unshredded storage.
+Deletes that rewrite base files and upserts without targets write unshredded data.
 
 # Staged file-group write handles
 
