@@ -471,7 +471,7 @@ pub(super) fn restamp_matched_rows(
 /// The MergeHandle body: read the group's current rows, apply the op, stamp
 /// meta, encode, and put — entirely inside the bounded write task pool.
 pub(super) fn merge_file_group_task(
-    ctx: MergeCtx,
+    mut ctx: MergeCtx,
     plan: MergePlan,
     markers: Option<crate::write::markers::MarkersGate>,
 ) -> futures::future::BoxFuture<'static, Result<MergeOutput>> {
@@ -482,6 +482,23 @@ pub(super) fn merge_file_group_task(
         let old = reader
             .read_file_slice(&plan.slice, &ReadOptions::new())
             .await?;
+        if matches!(plan.op, GroupOp::Compact)
+            && old
+                .schema()
+                .fields()
+                .iter()
+                .any(|field| crate::schema::variant::contains_variant(field))
+            && let Some(path) = plan.slice.base_file_relative_path()?
+        {
+            let parquet = crate::file_group::base_file::parquet::ParquetBaseFileReader::new(
+                ctx.storage.clone(),
+            );
+            let schema = parquet.get_schema(&path).await?;
+            ctx.variant_shredding = std::sync::Arc::new(crate::write::variant::compaction_targets(
+                &old.schema(),
+                &schema,
+            ));
+        }
         let storage = ctx.storage.clone();
         let (props, bloom, collect_ranges) = (ctx.props.clone(), ctx.bloom, ctx.collect_ranges);
         let path = relative_data_path(&plan.partition, &plan.out_name);

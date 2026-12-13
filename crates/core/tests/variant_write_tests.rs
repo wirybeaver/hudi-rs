@@ -239,24 +239,27 @@ async fn nested_shredding_preserves_list_boundaries_and_log_updates() {
         .append_with([batch("42")], options.clone())
         .await
         .unwrap();
-    let base = table
-        .get_file_slices(&ReadOptions::new())
-        .await
-        .unwrap()
-        .remove(0)
-        .base_file_relative_path()
-        .unwrap()
+    let assert_shredded = async |table: &Table| {
+        let base = table
+            .get_file_slices(&ReadOptions::new())
+            .await
+            .unwrap()
+            .remove(0)
+            .base_file_relative_path()
+            .unwrap()
+            .unwrap();
+        let file = ParquetRecordBatchReaderBuilder::try_new(
+            std::fs::File::open(dir.path().join(base)).unwrap(),
+        )
         .unwrap();
-    let file = ParquetRecordBatchReaderBuilder::try_new(
-        std::fs::File::open(dir.path().join(base)).unwrap(),
-    )
-    .unwrap();
-    assert!(
-        file.parquet_schema()
-            .columns()
-            .iter()
-            .any(|c| c.path().string().ends_with("payload.typed_value"))
-    );
+        assert!(
+            file.parquet_schema()
+                .columns()
+                .iter()
+                .any(|c| c.path().string().ends_with("payload.typed_value"))
+        );
+    };
+    assert_shredded(&table).await;
     table
         .upsert_with(
             [batch("77")],
@@ -289,6 +292,75 @@ async fn nested_shredding_preserves_list_boundaries_and_log_updates() {
             .values()
             .as_ref(),
         &[1, 2]
+    );
+    assert_eq!(table.compact().await.unwrap().num_file_groups, 1);
+    assert_shredded(&table).await;
+}
+
+#[tokio::test]
+async fn compaction_reuses_each_base_files_variant_layout() {
+    use hudi_core::table::AppendOptions;
+    use parquet::file::reader::{FileReader, SerializedFileReader};
+    let dir = tempfile::tempdir().unwrap();
+    let uri = dir.path().to_str().unwrap();
+    let mut table = Table::create(uri)
+        .with_table_name("layouts")
+        .with_table_type(TableTypeValue::MergeOnRead)
+        .with_record_key_fields(["id"])
+        .create()
+        .await
+        .unwrap();
+    let target = DataType::Struct(vec![Field::new("qty", DataType::Int64, true)].into());
+    table
+        .append_with(
+            [fixture::batch(vec![1], vec![Some(r#"{"qty":3}"#)])],
+            AppendOptions {
+                variant_shredding: [("v".into(), target)].into(),
+            },
+        )
+        .await
+        .unwrap();
+    table
+        .append([fixture::batch(vec![2], vec![Some(r#"{"qty":4}"#)])])
+        .await
+        .unwrap();
+    let first = table.get_file_slices(&ReadOptions::new()).await.unwrap();
+    let mut layouts = std::collections::HashMap::new();
+    let layout = |file: &str| {
+        let reader =
+            SerializedFileReader::new(std::fs::File::open(dir.path().join(file)).unwrap()).unwrap();
+        let schema = reader.metadata().file_metadata().schema_descr();
+        schema
+            .columns()
+            .iter()
+            .any(|c| c.path().string() == "v.typed_value.qty.typed_value")
+    };
+    for slice in first {
+        layouts.insert(
+            slice.file_id().to_owned(),
+            layout(&slice.base_file_relative_path().unwrap().unwrap()),
+        );
+    }
+    assert_eq!(layouts.values().filter(|x| **x).count(), 1);
+    table
+        .upsert([fixture::batch(
+            vec![1, 2],
+            vec![Some(r#"{"qty":7,"extra":true}"#), Some(r#"{"qty":8}"#)],
+        )])
+        .await
+        .unwrap();
+    assert_eq!(table.compact().await.unwrap().num_file_groups, 2);
+    let reopened = Table::new(uri).await.unwrap();
+    for slice in reopened.get_file_slices(&ReadOptions::new()).await.unwrap() {
+        assert_eq!(
+            layout(&slice.base_file_relative_path().unwrap().unwrap()),
+            layouts[slice.file_id()]
+        );
+    }
+    let rows = reopened.read(&ReadOptions::new()).await.unwrap();
+    assert_eq!(
+        variant_rows(&rows),
+        [(1, json!({"qty":7,"extra":true})), (2, json!({"qty":8}))]
     );
 }
 
