@@ -20,8 +20,10 @@
 # Variant writes
 
 On a Hudi v9 table, pass logical Arrow Variant columns to `Table::append` for unshredded output.
-Use `Table::append_with` and set `AppendOptions::variant_shredding` to map top-level Variant
-column names to Arrow target types. Values that do not fit a target stay in the residual.
+Use `Table::append_with` and set `AppendOptions::variant_shredding` to map Variant paths to Arrow
+target types. Use `event.payload` for a Variant inside a struct and `items[].payload` for one
+inside each list element. The path ends at the Variant column. The target type selects
+fields inside its value. Values outside the target stay in the residual.
 For COW or MOR upserts, pass logical Variant values to `Table::upsert`. To shred newly
 written base files and Parquet log blocks, use `Table::upsert_with` and set
 `UpsertOptions::variant_shredding`. Rust callers using exhaustive `UpsertOptions` literals
