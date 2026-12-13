@@ -21,7 +21,7 @@
 use crate::error::{CoreError, Result};
 use crate::schema::variant::contains_variant;
 use arrow_array::{ArrayRef, RecordBatch, cast::AsArray};
-use arrow_schema::{DataType, Field, Schema};
+use arrow_schema::{DataType, Field, FieldRef, Schema};
 use parquet::arrow::{ArrowSchemaConverter, arrow_writer::ArrowWriterOptions};
 use parquet::basic::LogicalType;
 use parquet::file::properties::WriterProperties;
@@ -33,7 +33,8 @@ use std::sync::Arc;
 /// Physical encoding options for a native INSERT commit.
 #[derive(Clone, Debug, Default)]
 pub struct AppendOptions {
-    /// Top-level Variant column names and their Parquet shredding target types.
+    /// Variant paths and their Parquet shredding targets. Use `event.payload` for
+    /// a struct child and `items[]` for the elements of a list of Variants.
     /// Unlisted columns use the default unshredded encoding.
     pub variant_shredding: BTreeMap<String, DataType>,
 }
@@ -83,6 +84,84 @@ fn validate_shredding_target(name: &str, target: &DataType) -> Result<()> {
     }
 }
 
+// Hudi column names are Avro identifiers. A dot descends into a struct and
+// [] applies the rest of the path to each list element, independent of the
+// Arrow element field name.
+fn split_field(path: &str) -> (&str, &str) {
+    path.split_at(path.find(['.', '[']).unwrap_or(path.len()))
+}
+
+fn shred_at(
+    field: &FieldRef,
+    column: &ArrayRef,
+    path: &str,
+    target: &DataType,
+) -> Result<(FieldRef, ArrayRef)> {
+    use arrow_array::{Array, FixedSizeListArray, LargeListArray, ListArray, StructArray};
+
+    let invalid = || CoreError::Schema(format!("cannot shred '{}' at '{path}'", field.name()));
+    let array: ArrayRef = if path.is_empty() {
+        field.try_extension_type::<VariantType>()?;
+        let values = VariantArray::try_new(column.as_ref())?;
+        Arc::new(shred_variant(&values, target)?.into_inner())
+    } else if let Some(child) = path.strip_prefix('.') {
+        let parent = column.as_struct_opt().ok_or_else(invalid)?;
+        let (name, rest) = split_field(child);
+        let (index, _) = parent.fields().find(name).ok_or_else(invalid)?;
+        let mut fields = parent.fields().to_vec();
+        let mut columns = parent.columns().to_vec();
+        (fields[index], columns[index]) = shred_at(&fields[index], &columns[index], rest, target)?;
+        Arc::new(StructArray::try_new(
+            fields.into(),
+            columns,
+            parent.nulls().cloned(),
+        )?)
+    } else if let Some(rest) = path.strip_prefix("[]") {
+        let nulls = column.nulls().cloned();
+        match field.data_type() {
+            DataType::List(element) => {
+                let list = column.as_list::<i32>();
+                let (field, values) = shred_at(element, list.values(), rest, target)?;
+                Arc::new(ListArray::try_new(
+                    field,
+                    list.offsets().clone(),
+                    values,
+                    nulls,
+                )?)
+            }
+            DataType::LargeList(element) => {
+                let list = column.as_list::<i64>();
+                let (field, values) = shred_at(element, list.values(), rest, target)?;
+                Arc::new(LargeListArray::try_new(
+                    field,
+                    list.offsets().clone(),
+                    values,
+                    nulls,
+                )?)
+            }
+            DataType::FixedSizeList(element, size) => {
+                let list = column.as_fixed_size_list();
+                let (field, values) = shred_at(element, list.values(), rest, target)?;
+                Arc::new(FixedSizeListArray::try_new_with_length(
+                    field,
+                    *size,
+                    values,
+                    nulls,
+                    list.len(),
+                )?)
+            }
+            _ => return Err(invalid()),
+        }
+    } else {
+        return Err(invalid());
+    };
+    let field = field
+        .as_ref()
+        .clone()
+        .with_data_type(array.data_type().clone());
+    Ok((Arc::new(field), array))
+}
+
 pub(super) fn encode_batches(
     batches: Vec<RecordBatch>,
     targets: &BTreeMap<String, DataType>,
@@ -100,18 +179,10 @@ pub(super) fn encode_batches(
             let mut fields = schema.fields().to_vec();
             let mut columns = batch.columns().to_vec();
             for (name, target) in targets {
-                let index = schema.index_of(name)?;
-                let field = &fields[index];
-                field.try_extension_type::<VariantType>()?;
-                let array = VariantArray::try_new(columns[index].as_ref())?;
-                let shredded = shred_variant(&array, target)?;
-                fields[index] = Arc::new(
-                    field
-                        .as_ref()
-                        .clone()
-                        .with_data_type(shredded.data_type().clone()),
-                );
-                columns[index] = Arc::new(shredded.into_inner());
+                let (root, path) = split_field(name);
+                let index = schema.index_of(root)?;
+                (fields[index], columns[index]) =
+                    shred_at(&fields[index], &columns[index], path, target)?;
             }
             Ok(RecordBatch::try_new(
                 Arc::new(Schema::new_with_metadata(fields, schema.metadata().clone())),

@@ -79,8 +79,8 @@ pub struct UpsertOptions {
     /// update wins as under commit-time ordering and the row keeps its stored
     /// ordering value.
     pub update_columns: Option<Vec<String>>,
-    /// Shredding target types for top-level Variant columns in newly written
-    /// base files and Parquet log blocks. Unlisted columns use unshredded storage.
+    /// Variant paths such as `event.payload` or `items[]` and their shredding
+    /// targets for newly written base files and Parquet log blocks.
     pub variant_shredding: std::collections::BTreeMap<String, arrow_schema::DataType>,
 }
 

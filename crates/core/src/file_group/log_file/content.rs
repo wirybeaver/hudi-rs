@@ -725,8 +725,8 @@ impl Decoder {
             let mut fields = None;
             for (i, field) in source.fields().iter().enumerate() {
                 if let Ok(target) = table.field_with_name(field.name())
-                    && target.has_valid_extension_type::<parquet::variant::VariantType>()
                     && target.data_type() != field.data_type()
+                    && crate::schema::variant::contains_variant(target)
                 {
                     fields.get_or_insert_with(|| source.fields().to_vec())[i] =
                         Arc::new(target.clone().with_nullable(field.is_nullable()));

@@ -192,6 +192,107 @@ async fn native_append_preserves_nested_variant_schema() {
 }
 
 #[tokio::test]
+async fn nested_shredding_preserves_list_boundaries_and_log_updates() {
+    use arrow_array::{ListArray, StringArray, cast::AsArray};
+    use arrow_buffer::OffsetBuffer;
+    use hudi_core::table::{AppendOptions, UpsertOptions};
+    use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
+
+    let dir = tempfile::tempdir().unwrap();
+    let uri = dir.path().to_str().unwrap();
+    let mut table = Table::create(uri)
+        .with_table_name("nested")
+        .with_table_type(TableTypeValue::MergeOnRead)
+        .with_record_key_fields(["id"])
+        .create()
+        .await
+        .unwrap();
+    let batch = |value: &str| {
+        let json: ArrayRef = Arc::new(StringArray::from(vec![value, r#""other""#]));
+        let v = parquet::variant::json_to_variant(&json).unwrap();
+        let item = StructArray::from(vec![
+            (
+                Arc::new(v.field("payload")),
+                Arc::new(v.into_inner()) as ArrayRef,
+            ),
+            (
+                Arc::new(Field::new("rank", DataType::Int32, false)),
+                Arc::new(Int32Array::from(vec![1, 2])) as ArrayRef,
+            ),
+        ]);
+        let items = ListArray::new(
+            Arc::new(Field::new("element", item.data_type().clone(), false)),
+            OffsetBuffer::new(vec![0, 2].into()),
+            Arc::new(item),
+            None,
+        );
+        RecordBatch::try_from_iter(vec![
+            ("id", Arc::new(Int32Array::from(vec![1])) as ArrayRef),
+            ("items", Arc::new(items) as ArrayRef),
+        ])
+        .unwrap()
+    };
+    let options = AppendOptions {
+        variant_shredding: [("items[].payload".into(), DataType::Int64)].into(),
+    };
+    table
+        .append_with([batch("42")], options.clone())
+        .await
+        .unwrap();
+    let base = table
+        .get_file_slices(&ReadOptions::new())
+        .await
+        .unwrap()
+        .remove(0)
+        .base_file_relative_path()
+        .unwrap()
+        .unwrap();
+    let file = ParquetRecordBatchReaderBuilder::try_new(
+        std::fs::File::open(dir.path().join(base)).unwrap(),
+    )
+    .unwrap();
+    assert!(
+        file.parquet_schema()
+            .columns()
+            .iter()
+            .any(|c| c.path().string().ends_with("payload.typed_value"))
+    );
+    table
+        .upsert_with(
+            [batch("77")],
+            UpsertOptions {
+                variant_shredding: options.variant_shredding,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let rows = Table::new(uri)
+        .await
+        .unwrap()
+        .read(&ReadOptions::new())
+        .await
+        .unwrap();
+    let items = rows[0]
+        .column_by_name("items")
+        .unwrap()
+        .as_list::<i32>()
+        .value(0);
+    let item = items.as_struct();
+    let payload = VariantArray::try_new(item.column_by_name("payload").unwrap()).unwrap();
+    assert_eq!(payload.try_value(0).unwrap().as_int64(), Some(77));
+    assert_eq!(payload.try_value(1).unwrap().as_string(), Some("other"));
+    assert_eq!(
+        item.column_by_name("rank")
+            .unwrap()
+            .as_primitive::<arrow_array::types::Int32Type>()
+            .values()
+            .as_ref(),
+        &[1, 2]
+    );
+}
+
+#[tokio::test]
 async fn version_8_rejects_variant_on_rewrite() {
     let temp = tempfile::tempdir().unwrap();
     let mut table = Table::create(temp.path().to_str().unwrap())
