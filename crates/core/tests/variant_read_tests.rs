@@ -64,9 +64,8 @@ async fn test_spark_variant_tables_snapshot_time_travel_and_projection() {
         let batches: Vec<_> = table
             .read_stream_with_variant(
                 &ReadOptions {
-                    filters: vec![],
                     projection: Some(vec!["v".into()]),
-                    hudi_options: Default::default(),
+                    ..Default::default()
                 },
                 VariantScan::default().with_projection("v", path),
             )
@@ -89,8 +88,8 @@ async fn test_spark_variant_tables_snapshot_time_travel_and_projection() {
             .read(
                 &ReadOptions::new()
                     .with_query_type(QueryType::Incremental)
-                    .with_start_timestamp(commits[0].completion_timestamp.as_ref().unwrap())
-                    .with_end_timestamp(commits[1].completion_timestamp.as_ref().unwrap())
+                    .with_start_timestamp(commits[0].completion_time.as_ref().unwrap())
+                    .with_end_timestamp(commits[1].completion_time.as_ref().unwrap())
                     .with_projection(["id", "v"]),
             )
             .await
@@ -100,7 +99,7 @@ async fn test_spark_variant_tables_snapshot_time_travel_and_projection() {
             vec![(1, json!({"new_field":123,"updated":true}))],
             "{name} incremental update"
         );
-        let first = &commits[0].timestamp;
+        let first = &commits[0].requested_time;
         let initial = table
             .read(&ReadOptions::new().with_as_of_timestamp(first))
             .await
@@ -359,6 +358,32 @@ async fn shredded_scalar_reads_the_latest_value() {
             "{fixture}"
         );
     }
+}
+
+#[tokio::test]
+async fn shredded_projection_keeps_the_filter_path() -> hudi_core::error::Result<()> {
+    use futures::TryStreamExt;
+    use hudi_core::expr::{
+        filter::col,
+        variant::{TypedVariantPath, VariantPredicate},
+    };
+
+    let table = Table::new(&table_path("variant_shredded_cow")).await?;
+    let predicate = VariantPredicate::new(col("v").eq("y"), "b", DataType::Utf8)?;
+    let scan = VariantScan::default()
+        .with_projection("v", TypedVariantPath::new("a", DataType::Int32)?)
+        .with_predicate(predicate);
+    let batches: Vec<_> = table
+        .read_stream_with_variant(&ReadOptions::new().with_projection(["v"]), scan)
+        .await?
+        .try_collect()
+        .await?;
+    let values: Vec<_> = batches
+        .iter()
+        .flat_map(|batch| batch.column(0).as_primitive::<Int32Type>().iter())
+        .collect();
+    assert_eq!(values, [Some(2)]);
+    Ok(())
 }
 
 #[tokio::test]

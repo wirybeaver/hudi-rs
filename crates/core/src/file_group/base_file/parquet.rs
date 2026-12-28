@@ -79,7 +79,7 @@ impl MetadataFetch for UncountedStoreFetch<'_> {
 /// with the known file size and normalized. Nothing here is counted:
 /// [`CountingReader`] wraps the reads above the split.
 #[derive(Clone)]
-struct ObjectStoreReader {
+pub(crate) struct ObjectStoreReader {
     store: Arc<dyn ObjectStore>,
     path: ObjPath,
     file_size: u64,
@@ -87,7 +87,7 @@ struct ObjectStoreReader {
 }
 
 impl ObjectStoreReader {
-    fn new(store: Arc<dyn ObjectStore>, path: ObjPath, file_size: u64) -> Self {
+    pub(crate) fn new(store: Arc<dyn ObjectStore>, path: ObjPath, file_size: u64) -> Self {
         Self {
             store,
             path,
@@ -98,7 +98,7 @@ impl ObjectStoreReader {
 
     /// Fetch the last `hint` bytes for the footer in one request rather than
     /// reading its length first.
-    fn with_footer_size_hint(mut self, hint: usize) -> Self {
+    pub(crate) fn with_footer_size_hint(mut self, hint: usize) -> Self {
         self.footer_size_hint = Some(hint);
         self
     }
@@ -860,6 +860,7 @@ type CountedBuilder = ParquetRecordBatchStreamBuilder<
 ///
 /// Reads Parquet files directly via `object_store` and the `parquet` crate.
 pub struct ParquetBaseFileReader {
+    variant: Option<Arc<crate::expr::variant::VariantProjection>>,
     storage: Arc<Storage>,
     /// Picks the rows of the surviving row groups to read from the page index.
     ///
@@ -875,8 +876,17 @@ impl ParquetBaseFileReader {
     pub fn new(storage: Arc<Storage>) -> Self {
         Self {
             storage,
+            variant: None,
             page_selector: None,
         }
+    }
+
+    pub(crate) fn with_variant_projection(
+        mut self,
+        variant: Arc<crate::expr::variant::VariantProjection>,
+    ) -> Self {
+        self.variant = Some(variant);
+        self
     }
 
     /// Prune the pages of the row groups a read keeps with `selector`. See
@@ -938,11 +948,17 @@ impl ParquetBaseFileReader {
         Ok((metadata, file_size))
     }
 
+    fn variant_mask(&self, metadata: &ParquetMetaData) -> Option<parquet::arrow::ProjectionMask> {
+        self.variant
+            .as_ref()?
+            .parquet_mask(metadata.file_metadata().schema_descr())
+    }
+
     /// Fetches the column chunks of `columns` in the first row group of the file
     /// `metadata` describes, for a read that will certainly decode them, so the
     /// fetch can run alongside other work (a merge's log scan) instead of after
-    /// it. Columns are matched by top-level field name; a nested field brings
-    /// all its leaves. `None` when the file has no rows, no column matches, or
+    /// it. Match top-level names and apply the same Variant leaf projection
+    /// as the stream. `None` when the file has no rows, no column matches, or
     /// the fetch fails: the read then fetches the chunks itself as without a
     /// seed, so a failure here only costs the overlap.
     ///
@@ -972,16 +988,20 @@ impl ParquetBaseFileReader {
             .filter_map(chunk_range)
             .map(|r| r.end)
             .max()?;
+        let mask = self.variant_mask(metadata);
         let ranges: Vec<Range<u64>> = row_group
             .columns()
             .iter()
-            .filter(|c| {
-                c.column_path()
-                    .parts()
-                    .first()
-                    .is_some_and(|top| columns.iter().any(|name| name == top))
+            .enumerate()
+            .filter(|(i, column)| {
+                mask.as_ref().is_none_or(|mask| mask.leaf_included(*i))
+                    && column
+                        .column_path()
+                        .parts()
+                        .first()
+                        .is_some_and(|top| columns.iter().any(|name| name == top))
             })
-            .filter_map(chunk_range)
+            .filter_map(|(_, column)| chunk_range(column))
             .collect();
         if ranges.is_empty() {
             return None;
@@ -1396,6 +1416,7 @@ impl ParquetBaseFileReader {
         }
 
         // Handle projection: convert column names to indices using builder's schema.
+        let mut mask = self.variant_mask(builder.metadata());
         if let Some(ref column_names) = options.projection {
             let arrow_schema = builder.schema();
             let projection: Vec<usize> = column_names
@@ -1424,7 +1445,13 @@ impl ParquetBaseFileReader {
                 builder.parquet_schema(),
                 projection.iter().copied(),
             );
-            builder = builder.with_projection(projection_mask);
+            match &mut mask {
+                Some(leaves) => leaves.intersect(&projection_mask),
+                None => mask = Some(projection_mask),
+            }
+        }
+        if let Some(mask) = mask {
+            builder = builder.with_projection(mask);
         }
 
         let read_order: Vec<usize> = match row_groups {
@@ -2233,6 +2260,79 @@ mod tests {
         let variant_array = VariantArray::try_new(batch.column_by_name("var").unwrap()).unwrap();
         assert_eq!(variant_array.value(0), Variant::from("iceberg"));
         assert_eq!(variant_array.value(1), Variant::from("hudi"));
+    }
+
+    #[tokio::test]
+    async fn test_nested_variant_projection_keeps_the_parent_residual() -> crate::Result<()> {
+        use crate::expr::variant::{TypedVariantPath, VariantProjection};
+        use arrow_array::{
+            BooleanArray, Int64Array, StringArray, StructArray, cast::AsArray, types::Int64Type,
+        };
+        use arrow_schema::{DataType, Schema};
+        use parquet::variant::{
+            ShreddedSchemaBuilder, VariantValueArrayBuilder, json_to_variant, shred_variant,
+        };
+
+        let json: ArrayRef = Arc::new(StringArray::from(vec![
+            r#"{"a":{"b":7,"c":1}}"#,
+            r#"{"a":{"b":9}}"#,
+        ]));
+        let plain = json_to_variant(&json)?;
+        let target = ShreddedSchemaBuilder::new()
+            .with_path("a.b", &DataType::Int64)?
+            .with_path("a.c", &DataType::Int64)?
+            .build();
+        let shredded = shred_variant(&plain, &target)?;
+        let schema = Arc::new(Schema::new(vec![shredded.field("v")]));
+
+        // Store the second object entirely in a.value, leaving a.typed_value null.
+        let (fields, mut columns, _) = shredded.into_inner().into_parts();
+        let (typed_index, _) = fields.find("typed_value").unwrap();
+        let object = columns[typed_index].as_struct();
+        let a = object["a"].as_struct();
+        let mut residual = VariantValueArrayBuilder::new(2);
+        residual.append_null();
+        residual.append_value(plain.value(1).get_object_field("a").unwrap());
+        let typed =
+            arrow::compute::nullif(&a["typed_value"], &BooleanArray::from(vec![false, true]))?;
+        let a = StructArray::new(
+            a.fields().clone(),
+            vec![Arc::new(residual.build()?), typed],
+            None,
+        );
+        columns[typed_index] = Arc::new(StructArray::new(
+            object.fields().clone(),
+            vec![Arc::new(a)],
+            None,
+        ));
+        let batch = RecordBatch::try_new(
+            schema,
+            vec![Arc::new(StructArray::new(fields, columns, None))],
+        )?;
+        let dir = TempDir::new()?;
+        let file = File::create(dir.path().join("nested.parquet"))?;
+        let mut writer = ArrowWriter::try_new(file, batch.schema(), None)?;
+        writer.write(&batch)?;
+        writer.close()?;
+
+        let projection = Arc::new(VariantProjection {
+            column: "v".into(),
+            path: TypedVariantPath::new("a.b", DataType::Int64)?,
+        });
+        let reader = ParquetBaseFileReader::new(temp_storage(&dir))
+            .with_variant_projection(projection.clone());
+        let batch = reader
+            .read_data("nested.parquet", BaseFileReadOptions::default())
+            .await?;
+        let root = batch.column(0).as_struct();
+        let a = root["typed_value"].as_struct()["a"].as_struct();
+        assert_eq!(a["typed_value"].as_struct().column_names(), ["b"]);
+        let result = projection.finish_batch(batch)?;
+        assert_eq!(
+            result.column(0).as_primitive::<Int64Type>(),
+            &Int64Array::from(vec![7, 9])
+        );
+        Ok(())
     }
 
     #[tokio::test]
